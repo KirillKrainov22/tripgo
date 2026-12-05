@@ -2,6 +2,7 @@
 
 DOCKER_IMAGE ?= tripgo:lab1
 DOCKER_PORT ?= 8080
+DOCKER_GRPC_PORT ?= 9091
 GREMLINS ?= github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
 
 run:
@@ -18,12 +19,17 @@ docker-run:
 	@test -f .env || { echo 'Run tripgoctl environment start first: .env is missing' >&2; exit 1; }
 	@set -a; . ./.env.example; . ./.env; set +a; \
 	container_url() { printf '%s' "$$1" | sed -E 's@^(https?://)(localhost|127\.0\.0\.1|\[::1\])([:/]|$$)@\1host.docker.internal\3@'; }; \
+	container_addr() { printf '%s' "$$1" | sed -E 's@(^|,)(localhost|127\.0\.0\.1|\[::1\]):@\1host.docker.internal:@g'; }; \
 	DATABASE_URL=$$(printf '%s' "$$DATABASE_URL" | sed 's/@localhost:/@host.docker.internal:/; s/@127\.0\.0\.1:/@host.docker.internal:/'); \
 	PUSH_HTTP_URL=$$(container_url "$$PUSH_HTTP_URL"); \
+	PUSH_GRPC_ADDR=$$(container_addr "$$PUSH_GRPC_ADDR"); \
+	BROKER_BROKERS=$$(container_addr "$$BROKER_BROKERS"); \
 	OTEL_EXPORTER_OTLP_ENDPOINT=$$(container_url "$$OTEL_EXPORTER_OTLP_ENDPOINT"); \
-	docker run --rm --read-only -p 127.0.0.1:$(DOCKER_PORT):8080 \
+	set --; if [ "$$(uname -s)" = Linux ]; then set -- --add-host=host.docker.internal:host-gateway; fi; \
+	docker run --rm --read-only "$$@" -p 127.0.0.1:$(DOCKER_PORT):8080 -p 127.0.0.1:$(DOCKER_GRPC_PORT):9091 \
 		--env-file .env.example --env-file .env \
-		-e HTTP_ADDR=:8080 -e DATABASE_URL -e PUSH_HTTP_URL -e OTEL_EXPORTER_OTLP_ENDPOINT $(DOCKER_IMAGE)
+		-e HTTP_ADDR=:8080 -e GRPC_ADDR=:9091 -e DATABASE_URL -e PUSH_HTTP_URL -e PUSH_GRPC_ADDR \
+		-e BROKER_BROKERS -e BROKER_LOOPBACK_HOST=host.docker.internal -e OTEL_EXPORTER_OTLP_ENDPOINT $(DOCKER_IMAGE)
 
 PROTOC ?= protoc
 
@@ -48,7 +54,7 @@ mutation:
 
 test-integration:
 	@test -f .env || { echo 'Run tripgoctl environment start first: .env is missing' >&2; exit 1; }
-	@set -a; . ./.env.example; . ./.env; set +a; go test -race -count=1 -tags integration ./internal/repository/...
+	@set -a; . ./.env.example; . ./.env; set +a; go test -race -count=1 -tags integration ./internal/repository/... ./internal/consumer/... ./internal/container/... ./internal/infra/kafka/...
 
 migrate:
 	@test -f .env || { echo 'Run tripgoctl environment start first: .env is missing' >&2; exit 1; }
