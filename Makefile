@@ -48,7 +48,7 @@ mutation:
 
 test-integration:
 	@test -f .env || { echo 'Run tripgoctl environment start first: .env is missing' >&2; exit 1; }
-	@set -a; . ./.env.example; . ./.env; set +a; go test -race -count=1 -tags integration ./internal/repository/...
+	@set -a; . ./.env.example; . ./.env; set +a; go test -race -count=1 -tags integration ./internal/repository/... ./internal/consumer/... ./internal/container/... ./internal/infra/kafka/...
 
 migrate:
 	@test -f .env || { echo 'Run tripgoctl environment start first: .env is missing' >&2; exit 1; }

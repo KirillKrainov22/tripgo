@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
 	"github.com/KirillKrainov22/tripgo/internal/config"
+	"github.com/KirillKrainov22/tripgo/internal/consumer/tripcommands"
+	"github.com/KirillKrainov22/tripgo/internal/gateway/events"
 	"github.com/KirillKrainov22/tripgo/internal/gateway/push"
 	grpcserver "github.com/KirillKrainov22/tripgo/internal/grpc/server"
 	grpcadd "github.com/KirillKrainov22/tripgo/internal/grpc/trip/addposition"
@@ -26,14 +29,17 @@ import (
 	tripcreatehttp "github.com/KirillKrainov22/tripgo/internal/http/trip/create"
 	tripfinishhttp "github.com/KirillKrainov22/tripgo/internal/http/trip/finish"
 	tripgethttp "github.com/KirillKrainov22/tripgo/internal/http/trip/get"
+	"github.com/KirillKrainov22/tripgo/internal/infra/kafka"
 	"github.com/KirillKrainov22/tripgo/internal/infra/postgres"
 	"github.com/KirillKrainov22/tripgo/internal/infra/postgres/transaction"
 	"github.com/KirillKrainov22/tripgo/internal/infra/telemetry"
+	commandrepo "github.com/KirillKrainov22/tripgo/internal/repository/command"
 	idempotencyrepo "github.com/KirillKrainov22/tripgo/internal/repository/idempotency"
 	positionrepo "github.com/KirillKrainov22/tripgo/internal/repository/position"
 	triprepo "github.com/KirillKrainov22/tripgo/internal/repository/trip"
 	positionlist "github.com/KirillKrainov22/tripgo/internal/usecase/position/list"
 	positionsave "github.com/KirillKrainov22/tripgo/internal/usecase/position/save"
+	commanduc "github.com/KirillKrainov22/tripgo/internal/usecase/trip/command"
 	"github.com/KirillKrainov22/tripgo/internal/usecase/trip/create"
 	"github.com/KirillKrainov22/tripgo/internal/usecase/trip/finish"
 	"github.com/KirillKrainov22/tripgo/internal/usecase/trip/get"
@@ -41,7 +47,14 @@ import (
 	"github.com/KirillKrainov22/tripgo/internal/worker/positions"
 )
 
+type positionGateway interface {
+	RequestPosition(context.Context, uuid.UUID, uuid.UUID) error
+	Close()
+}
+
 type App struct {
+	producer       *kafka.Producer
+	consumer       *kafka.Consumer
 	logger         *slog.Logger
 	telemetry      *telemetry.Telemetry
 	pool           *pgxpool.Pool
@@ -50,7 +63,7 @@ type App struct {
 	cancelRequests context.CancelFunc
 	cleaner        *idempotencyworker.Cleaner
 	poller         *positions.Pool
-	push           *push.GRPCClient
+	push           positionGateway
 	grpcServer     *grpc.Server
 	grpcListener   net.Listener
 	backgroundCtx  context.Context
@@ -92,7 +105,16 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *tel
 	keys := idempotencyrepo.New(pool, cfg.DatabaseQueryTimeout)
 	positionStore := positionrepo.New(pool, cfg.DatabaseQueryTimeout)
 	txManager := transaction.NewManager(pool, cfg.DatabaseTxTimeout)
-	pushClient, err := push.NewGRPC(cfg.PushGRPCAddr, cfg.PushRequestTimeout, logger, meter, tel.TracerProvider)
+	var pushClient positionGateway
+	var err error
+	switch cfg.PushTransport {
+	case "grpc":
+		pushClient, err = push.NewGRPC(cfg.PushGRPCAddr, cfg.PushRequestTimeout, logger, meter, tel.TracerProvider)
+	case "http":
+		pushClient = push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout, tel.TracerProvider)
+	default:
+		return nil, fmt.Errorf("unsupported PUSH_TRANSPORT %q", cfg.PushTransport)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +146,30 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *tel
 
 	createUC := create.New(trips, keys, txManager, tripMetrics, logger, cfg.IdempotencyTTL)
 	getUC := get.New(trips)
-	finishUC := finish.New(trips, txManager, tripMetrics, logger)
+	producer, err := kafka.NewProducer(cfg.Brokers, cfg.BrokerTimeout, meter, tel.TracerProvider)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !built {
+			producer.Close()
+		}
+	}()
+	eventMetrics, err := telemetry.NewEventMetrics(meter)
+	if err != nil {
+		return nil, err
+	}
+	commands := commanduc.New(commandrepo.New(pool, cfg.DatabaseQueryTimeout), txManager, createUC, tripMetrics, logger)
+	consumer, err := kafka.NewConsumer(cfg.Brokers, cfg.CommandsTopic, cfg.ConsumerGroup, cfg.ConsumerWorkers, cfg.BrokerTimeout, cfg.BrokerReconnectInterval, tripcommands.New(commands, producer, cfg.DLQTopic, eventMetrics, logger, tel.TracerProvider), meter, logger)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !built {
+			consumer.Close()
+		}
+	}()
+	finishUC := finish.New(trips, txManager, tripMetrics, logger).WithEvents(events.New(producer, cfg.EventsTopic), eventMetrics)
 	saveUC := positionsave.New(trips, positionStore, txManager, poller, tripMetrics)
 	listUC := positionlist.New(trips, positionStore)
 	grpcServer, err := grpcserver.New(grpcserver.Handlers{Create: grpccreate.New(createUC).Handle, Get: grpcget.New(getUC).Handle, Finish: grpcfinish.New(finishUC).Handle, AddPosition: grpcadd.New(saveUC).Handle, ListPositions: grpclist.New(listUC).Handle}, logger, meter, tel.TracerProvider)
@@ -170,6 +215,7 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *tel
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
 	return &App{
+		producer: producer, consumer: consumer,
 		grpcServer: grpcServer, grpcListener: grpcListener,
 		logger:         logger,
 		telemetry:      tel,
@@ -196,7 +242,7 @@ func (a *App) Start() <-chan error {
 		a.cleaner.Run(a.backgroundCtx)
 	}()
 	a.poller.Start(context.WithoutCancel(a.backgroundCtx))
-	serveErrors := make(chan error, 2)
+	serveErrors := make(chan error, 3)
 	go func() {
 		err := a.server.Serve(a.listener)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -212,6 +258,13 @@ func (a *App) Start() <-chan error {
 		serveErrors <- err
 	}()
 	a.logger.Info("gRPC server started", "address", a.grpcListener.Addr().String())
+	consumerErrors := a.consumer.Start(context.WithoutCancel(a.backgroundCtx))
+	go func() {
+		err := <-consumerErrors
+		if err != nil {
+			serveErrors <- err
+		}
+	}()
 	a.logger.Info("HTTP server started", "address", a.listener.Addr().String())
 	return serveErrors
 }
@@ -237,6 +290,10 @@ func (a *App) Shutdown(ctx context.Context) error {
 	if err := a.poller.StopWorkers(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if err := a.consumer.Stop(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	a.producer.Close()
 	a.push.Close()
 
 	if err := a.telemetry.Shutdown(ctx); err != nil {

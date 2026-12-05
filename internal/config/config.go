@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -11,6 +12,15 @@ import (
 )
 
 type Config struct {
+	PushTransport              string
+	BrokerReconnectInterval    time.Duration
+	Brokers                    []string
+	EventsTopic                string
+	CommandsTopic              string
+	DLQTopic                   string
+	ConsumerGroup              string
+	BrokerTimeout              time.Duration
+	ConsumerWorkers            int
 	HTTPAddr                   string
 	GRPCAddr                   string
 	PushGRPCAddr               string
@@ -44,17 +54,9 @@ func Load() (Config, error) {
 	var cfg Config
 	var err error
 
-	cfg.HTTPAddr, err = required("HTTP_ADDR")
+	cfg.HTTPAddr, err = address("HTTP_ADDR")
 	if err != nil {
 		return Config{}, err
-	}
-	_, port, err := net.SplitHostPort(cfg.HTTPAddr)
-	if err != nil {
-		return Config{}, fmt.Errorf("HTTP_ADDR: expected host:port (for example :8080)")
-	}
-	portNumber, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || portNumber == 0 {
-		return Config{}, fmt.Errorf("HTTP_ADDR: port must be an integer between 1 and 65535")
 	}
 
 	level, err := required("LOG_LEVEL")
@@ -88,6 +90,8 @@ func Load() (Config, error) {
 		{"POSITION_CHECK_INTERVAL", &cfg.PositionCheckInterval},
 		{"POSITION_STALE_AFTER", &cfg.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", &cfg.PushRequestTimeout},
+		{"BROKER_REQUEST_TIMEOUT", &cfg.BrokerTimeout},
+		{"BROKER_RECONNECT_INTERVAL", &cfg.BrokerReconnectInterval},
 	} {
 		value, err := required(setting.name)
 		if err != nil {
@@ -150,20 +154,19 @@ func Load() (Config, error) {
 		name string
 		dest *string
 	}{{"GRPC_ADDR", &cfg.GRPCAddr}, {"PUSH_GRPC_ADDR", &cfg.PushGRPCAddr}} {
-		value, err := required(setting.name)
+		value, err := address(setting.name)
 		if err != nil {
 			return Config{}, err
 		}
-		_, port, err := net.SplitHostPort(value)
-		if err != nil {
-			return Config{}, fmt.Errorf("%s: expected host:port", setting.name)
-		}
-		number, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || number == 0 {
-			return Config{}, fmt.Errorf("%s: invalid port", setting.name)
-		}
 		*setting.dest = value
 	}
+	if err := cfg.loadPush(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadBroker(); err != nil {
+		return Config{}, err
+	}
+
 	return cfg, nil
 }
 
@@ -185,4 +188,75 @@ func integer(name string) (int32, error) {
 		return 0, fmt.Errorf("%s: expected a 32-bit integer", name)
 	}
 	return int32(number), nil
+}
+
+func (cfg *Config) loadBroker() error {
+	for _, setting := range []struct {
+		name string
+		dest *string
+	}{{"TRIP_EVENTS_TOPIC", &cfg.EventsTopic}, {"TRIP_COMMANDS_TOPIC", &cfg.CommandsTopic}, {"TRIP_COMMANDS_DLQ_TOPIC", &cfg.DLQTopic}, {"CONSUMER_GROUP", &cfg.ConsumerGroup}} {
+		value, err := required(setting.name)
+		if err != nil {
+			return err
+		}
+		*setting.dest = value
+	}
+	brokers, err := required("BROKER_BROKERS")
+	if err != nil {
+		return err
+	}
+	cfg.Brokers = strings.Split(brokers, ",")
+	for _, broker := range cfg.Brokers {
+		if _, _, err := net.SplitHostPort(broker); err != nil {
+			return fmt.Errorf("BROKER_BROKERS: invalid address %q", broker)
+		}
+	}
+	workers, err := integer("CONSUMER_WORKERS")
+	if err != nil {
+		return err
+	}
+	if workers <= 0 {
+		return fmt.Errorf("CONSUMER_WORKERS: must be positive")
+	}
+	cfg.ConsumerWorkers = int(workers)
+	return nil
+}
+
+func (cfg *Config) loadPush() error {
+	value, err := required("PUSH_TRANSPORT")
+	if err != nil {
+		return err
+	}
+	switch value {
+	case "grpc":
+	case "http":
+		cfg.PushHTTPURL, err = required("PUSH_HTTP_URL")
+		if err != nil {
+			return err
+		}
+		address, err := url.Parse(cfg.PushHTTPURL)
+		if err != nil || address.Host == "" || (address.Scheme != "http" && address.Scheme != "https") {
+			return fmt.Errorf("PUSH_HTTP_URL: expected an http or https URL")
+		}
+	default:
+		return fmt.Errorf("PUSH_TRANSPORT: expected grpc or http")
+	}
+	cfg.PushTransport = value
+	return nil
+}
+
+func address(name string) (string, error) {
+	value, err := required(name)
+	if err != nil {
+		return "", err
+	}
+	_, port, err := net.SplitHostPort(value)
+	if err != nil {
+		return "", fmt.Errorf("%s: expected host:port", name)
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 {
+		return "", fmt.Errorf("%s: port must be an integer between 1 and 65535", name)
+	}
+	return value, nil
 }
