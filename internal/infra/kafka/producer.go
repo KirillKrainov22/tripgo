@@ -8,6 +8,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -36,6 +37,18 @@ func (p *Producer) Publish(ctx context.Context, record *kgo.Record) error {
 	defer cancel()
 	ctx, span := p.tracer.Start(ctx, "publish", trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(attribute.String("messaging.destination.name", record.Topic)))
 	defer span.End()
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	headers := make([]kgo.RecordHeader, 0, len(record.Headers)+len(carrier))
+	for _, header := range record.Headers {
+		if header.Key != "traceparent" && header.Key != "tracestate" {
+			headers = append(headers, header)
+		}
+	}
+	for key, value := range carrier {
+		headers = append(headers, kgo.RecordHeader{Key: key, Value: []byte(value)})
+	}
+	record.Headers = headers
 	started := time.Now()
 	// The buffered promise must remain non-blocking if the caller times out first.
 	result := make(chan error, 1)

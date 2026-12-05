@@ -513,3 +513,18 @@ DOCKER_TEST_GRPC_ADDR=127.0.0.1:9091 DOCKER_TEST_HTTP_URL=http://127.0.0.1:8080 
 повторите её `command_id`, затем отправьте битое сообщение и следующую валидную
 команду. В БД должны появиться две поездки, в DLQ — битое сообщение.
 В описание PR приложите скриншот DLQ из `docs/lab04-dlq.jpg`.
+
+
+### Сквозная трассировка
+
+W3C TraceContext передаётся в gRPC metadata (`traceparent`, `tracestate`) и в
+заголовках Kafka. Producer создаёт спан `publish` с
+`messaging.destination.name`, consumer извлекает контекст и продолжает его
+спаном `consume`. Контекст обработки передаётся usecase и SQL-запросам.
+
+Для демонстрации выполните `make test-integration`. Тест `TestCommandTrace`
+публикует команду с активным спаном и печатает `trace_id`. По нему в Jaeger
+видны `create-trip-command → publish → consume` и SQL создания поездки.
+Команда поступает в `trip.commands.v1`, событие завершения публикуется в
+`trip.events.v1` для внешних потребителей. Обычная публикация через Console
+не имеет родительского спана, поэтому для демонстрации используется тестовый producer.

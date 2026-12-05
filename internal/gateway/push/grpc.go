@@ -9,9 +9,11 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	pb "github.com/KirillKrainov22/tripgo/internal/generated/push/v1"
@@ -43,6 +45,14 @@ func (c *GRPCClient) RequestPosition(ctx context.Context, tripID, driverID uuid.
 	defer cancel()
 	ctx, span := c.tracer.Start(ctx, pb.PushService_SendPush_FullMethodName, trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	md, _ := metadata.FromOutgoingContext(ctx)
+	md = md.Copy()
+	for key, value := range carrier {
+		md.Set(key, value)
+	}
+	ctx = metadata.NewOutgoingContext(ctx, md)
 	started := time.Now()
 	_, err := c.client.SendPush(ctx, &pb.SendPushRequest{RequestId: uuid.NewString(), RecipientId: driverID.String(), Kind: pb.PushKind_PUSH_KIND_REQUEST_POSITION, Data: map[string]string{"trip_id": tripID.String()}})
 	code := status.Code(err)
