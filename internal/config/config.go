@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -13,6 +12,8 @@ import (
 
 type Config struct {
 	HTTPAddr                   string
+	GRPCAddr                   string
+	PushGRPCAddr               string
 	LogLevel                   slog.Level
 	ShutdownTimeout            time.Duration
 	HTTPReadTimeout            time.Duration
@@ -145,13 +146,23 @@ func Load() (Config, error) {
 	}
 	cfg.PositionScanBatchSize = int(batchSize)
 
-	cfg.PushHTTPURL, err = required("PUSH_HTTP_URL")
-	if err != nil {
-		return Config{}, err
-	}
-	pushURL, err := url.Parse(cfg.PushHTTPURL)
-	if err != nil || (pushURL.Scheme != "http" && pushURL.Scheme != "https") || pushURL.Host == "" {
-		return Config{}, fmt.Errorf("PUSH_HTTP_URL: expected an http or https URL")
+	for _, setting := range []struct {
+		name string
+		dest *string
+	}{{"GRPC_ADDR", &cfg.GRPCAddr}, {"PUSH_GRPC_ADDR", &cfg.PushGRPCAddr}} {
+		value, err := required(setting.name)
+		if err != nil {
+			return Config{}, err
+		}
+		_, port, err := net.SplitHostPort(value)
+		if err != nil {
+			return Config{}, fmt.Errorf("%s: expected host:port", setting.name)
+		}
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return Config{}, fmt.Errorf("%s: invalid port", setting.name)
+		}
+		*setting.dest = value
 	}
 	return cfg, nil
 }

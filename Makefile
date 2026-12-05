@@ -25,7 +25,10 @@ docker-run:
 		--env-file .env.example --env-file .env \
 		-e HTTP_ADDR=:8080 -e DATABASE_URL -e PUSH_HTTP_URL -e OTEL_EXPORTER_OTLP_ENDPOINT $(DOCKER_IMAGE)
 
+PROTOC ?= protoc
+
 generate:
+	$(PROTOC) -I contracts/proto --plugin=protoc-gen-go="$(shell go tool -n protoc-gen-go)" --plugin=protoc-gen-go-grpc="$(shell go tool -n protoc-gen-go-grpc)" --go_out=internal/generated --go_opt=paths=source_relative --go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative contracts/proto/trip/v1/trip_service.proto contracts/proto/push/v1/push.proto
 	go tool oapi-codegen -config oapi-codegen.yaml contracts/openapi/trip-service.openapi.yaml
 	go generate ./...
 

@@ -10,9 +10,16 @@ import (
 	"os"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 
 	"github.com/KirillKrainov22/tripgo/internal/config"
 	"github.com/KirillKrainov22/tripgo/internal/gateway/push"
+	grpcserver "github.com/KirillKrainov22/tripgo/internal/grpc/server"
+	grpcadd "github.com/KirillKrainov22/tripgo/internal/grpc/trip/addposition"
+	grpccreate "github.com/KirillKrainov22/tripgo/internal/grpc/trip/create"
+	grpcfinish "github.com/KirillKrainov22/tripgo/internal/grpc/trip/finish"
+	grpcget "github.com/KirillKrainov22/tripgo/internal/grpc/trip/get"
+	grpclist "github.com/KirillKrainov22/tripgo/internal/grpc/trip/listpositions"
 	positionlisthttp "github.com/KirillKrainov22/tripgo/internal/http/position/list"
 	positionsavehttp "github.com/KirillKrainov22/tripgo/internal/http/position/save"
 	"github.com/KirillKrainov22/tripgo/internal/http/router"
@@ -43,7 +50,9 @@ type App struct {
 	cancelRequests context.CancelFunc
 	cleaner        *idempotencyworker.Cleaner
 	poller         *positions.Pool
-	push           *push.Client
+	push           *push.GRPCClient
+	grpcServer     *grpc.Server
+	grpcListener   net.Listener
 	backgroundCtx  context.Context
 	stopBackground context.CancelFunc
 	backgroundDone chan struct{}
@@ -83,7 +92,16 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *tel
 	keys := idempotencyrepo.New(pool, cfg.DatabaseQueryTimeout)
 	positionStore := positionrepo.New(pool, cfg.DatabaseQueryTimeout)
 	txManager := transaction.NewManager(pool, cfg.DatabaseTxTimeout)
-	pushClient := push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout, tel.TracerProvider)
+	pushClient, err := push.NewGRPC(cfg.PushGRPCAddr, cfg.PushRequestTimeout, logger, meter, tel.TracerProvider)
+	if err != nil {
+		return nil, err
+	}
+	built := false
+	defer func() {
+		if !built {
+			pushClient.Close()
+		}
+	}()
 
 	tripMetrics, err := telemetry.NewTripMetrics(meter)
 	if err != nil {
@@ -104,12 +122,21 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *tel
 		return nil, err
 	}
 
+	createUC := create.New(trips, keys, txManager, tripMetrics, logger, cfg.IdempotencyTTL)
+	getUC := get.New(trips)
+	finishUC := finish.New(trips, txManager, tripMetrics, logger)
+	saveUC := positionsave.New(trips, positionStore, txManager, poller, tripMetrics)
+	listUC := positionlist.New(trips, positionStore)
+	grpcServer, err := grpcserver.New(grpcserver.Handlers{Create: grpccreate.New(createUC).Handle, Get: grpcget.New(getUC).Handle, Finish: grpcfinish.New(finishUC).Handle, AddPosition: grpcadd.New(saveUC).Handle, ListPositions: grpclist.New(listUC).Handle}, logger, meter, tel.TracerProvider)
+	if err != nil {
+		return nil, err
+	}
 	handler, err := router.New(router.Config{
-		CreateTrip:     tripcreatehttp.New(create.New(trips, keys, txManager, tripMetrics, logger, cfg.IdempotencyTTL), logger),
-		GetTrip:        tripgethttp.New(get.New(trips), logger),
-		FinishTrip:     tripfinishhttp.New(finish.New(trips, txManager, tripMetrics, logger), logger),
-		SavePosition:   positionsavehttp.New(positionsave.New(trips, positionStore, txManager, poller, tripMetrics), logger),
-		ListPositions:  positionlisthttp.New(positionlist.New(trips, positionStore), logger),
+		CreateTrip:     tripcreatehttp.New(createUC, logger),
+		GetTrip:        tripgethttp.New(getUC, logger),
+		FinishTrip:     tripfinishhttp.New(finishUC, logger),
+		SavePosition:   positionsavehttp.New(saveUC, logger),
+		ListPositions:  positionlisthttp.New(listUC, logger),
 		Ping:           pool.Ping,
 		ReadyTimeout:   cfg.DatabaseQueryTimeout,
 		Logger:         logger,
@@ -125,6 +152,12 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *tel
 		return nil, fmt.Errorf("listen on HTTP_ADDR: %w", err)
 	}
 
+	grpcListener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.GRPCAddr)
+	if err != nil {
+		_ = listener.Close()
+		return nil, fmt.Errorf("listen on GRPC_ADDR: %w", err)
+	}
+	built = true
 	requestCtx, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
 	backgroundCtx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
 	server := &http.Server{
@@ -137,6 +170,7 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *tel
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
 	return &App{
+		grpcServer: grpcServer, grpcListener: grpcListener,
 		logger:         logger,
 		telemetry:      tel,
 		pool:           pool,
@@ -162,7 +196,7 @@ func (a *App) Start() <-chan error {
 		a.cleaner.Run(a.backgroundCtx)
 	}()
 	a.poller.Start(context.WithoutCancel(a.backgroundCtx))
-	serveErrors := make(chan error, 1)
+	serveErrors := make(chan error, 2)
 	go func() {
 		err := a.server.Serve(a.listener)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -170,18 +204,31 @@ func (a *App) Start() <-chan error {
 		}
 		serveErrors <- err
 	}()
+	go func() {
+		err := a.grpcServer.Serve(a.grpcListener)
+		if errors.Is(err, grpc.ErrServerStopped) {
+			err = nil
+		}
+		serveErrors <- err
+	}()
+	a.logger.Info("gRPC server started", "address", a.grpcListener.Addr().String())
 	a.logger.Info("HTTP server started", "address", a.listener.Addr().String())
 	return serveErrors
 }
 
 func (a *App) Shutdown(ctx context.Context) error {
 	var errs []error
+	grpcDone := make(chan struct{})
+	go func() { a.grpcServer.GracefulStop(); close(grpcDone) }()
 	if err := a.server.Shutdown(ctx); err != nil {
 		a.cancelRequests()
 		_ = a.server.Close()
 		errs = append(errs, fmt.Errorf("HTTP shutdown: %w", err))
 	}
 
+	if err := wait(ctx, grpcDone); err != nil {
+		return err
+	}
 	a.stopBackground()
 	a.poller.StopScanner()
 	if err := wait(ctx, a.backgroundDone); err != nil {
