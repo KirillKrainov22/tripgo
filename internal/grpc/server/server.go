@@ -7,11 +7,13 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 
@@ -37,6 +39,14 @@ func New(handlers Handlers, logger *slog.Logger, meter metric.Meter, tp trace.Tr
 		return nil, err
 	}
 	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		carrier := propagation.MapCarrier{}
+		for _, key := range (propagation.TraceContext{}).Fields() {
+			if values := md.Get(key); len(values) > 0 {
+				carrier.Set(key, values[0])
+			}
+		}
+		ctx = propagation.TraceContext{}.Extract(ctx, carrier)
 		ctx, span := tp.Tracer("tripgo/grpc").Start(ctx, info.FullMethod, trace.WithSpanKind(trace.SpanKindServer))
 		defer span.End()
 		started := time.Now()

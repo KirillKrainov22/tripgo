@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/KirillKrainov22/tripgo/internal/domain/trip"
@@ -66,7 +68,12 @@ func decode(value []byte) (uuid.UUID, model.CreateTripInput, error) {
 }
 
 func (h *Handler) Handle(ctx context.Context, record *kgo.Record) error {
-	ctx, span := h.tracer.Start(ctx, "consume", trace.WithSpanKind(trace.SpanKindConsumer))
+	carrier := propagation.MapCarrier{}
+	for _, header := range record.Headers {
+		carrier.Set(header.Key, string(header.Value))
+	}
+	ctx = propagation.TraceContext{}.Extract(ctx, carrier)
+	ctx, span := h.tracer.Start(ctx, "consume", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attribute.String("messaging.destination.name", record.Topic)))
 	defer span.End()
 	id, input, err := decode(record.Value)
 	duplicate := false
