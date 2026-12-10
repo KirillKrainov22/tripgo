@@ -29,7 +29,11 @@ func (u *UseCase) Create(ctx context.Context, input model.CreateTripInput) (mode
 	if err := input.Data.Validate(); err != nil {
 		return model.CreateTripResult{}, err
 	}
-	id, err := uuid.NewRandom()
+	id := input.TripID
+	var err error
+	if id == uuid.Nil {
+		id, err = uuid.NewRandom()
+	}
 	if err != nil {
 		return model.CreateTripResult{}, fmt.Errorf("generate trip id: %w", err)
 	}
@@ -64,7 +68,7 @@ func (u *UseCase) Create(ctx context.Context, input model.CreateTripInput) (mode
 	if err != nil {
 		return model.CreateTripResult{}, fmt.Errorf("create trip: %w", err)
 	}
-	if !result.Replayed {
+	if !result.Replayed && input.TripID == uuid.Nil {
 		u.metrics.TripCreated(ctx)
 		u.logger.InfoContext(ctx, "trip created", "trip_id", result.Trip.ID.String())
 	}
