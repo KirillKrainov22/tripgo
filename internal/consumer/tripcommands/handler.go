@@ -89,13 +89,16 @@ func (h *Handler) Handle(ctx context.Context, record *kgo.Record) error {
 		return nil
 	}
 	span.RecordError(err)
-	h.logger.ErrorContext(ctx, "command sent to DLQ", "error", err, "topic", record.Topic, "partition", record.Partition, "offset", record.Offset)
 	headers := append([]kgo.RecordHeader(nil), record.Headers...)
 	headers = append(headers, []kgo.RecordHeader{
 		{Key: "dlq.reason", Value: []byte("processing_error")}, {Key: "dlq.error", Value: []byte(err.Error())}, {Key: "dlq.original_topic", Value: []byte(record.Topic)}, {Key: "dlq.original_partition", Value: []byte(strconv.FormatInt(int64(record.Partition), 10))}, {Key: "dlq.original_offset", Value: []byte(strconv.FormatInt(record.Offset, 10))}, {Key: "dlq.occurred_at", Value: []byte(time.Now().UTC().Format(time.RFC3339Nano))},
 	}...)
 	delivery := &deliveryError{publish: func(ctx context.Context) error {
-		return h.publisher.Publish(ctx, &kgo.Record{Topic: h.dlq, Key: record.Key, Value: record.Value, Headers: headers})
+		if publishErr := h.publisher.Publish(ctx, &kgo.Record{Topic: h.dlq, Key: record.Key, Value: record.Value, Headers: headers}); publishErr != nil {
+			return publishErr
+		}
+		h.logger.ErrorContext(ctx, "command sent to DLQ", "error", err, "topic", record.Topic, "partition", record.Partition, "offset", record.Offset)
+		return nil
 	}, metrics: h.metrics}
 	if err := delivery.Retry(ctx); err != nil {
 		delivery.cause = err

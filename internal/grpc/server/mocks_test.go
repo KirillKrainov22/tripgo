@@ -200,7 +200,7 @@ func (m *MockpositionLister) EXPECT() *MockpositionListerMockRecorder {
 }
 
 // List mocks base method.
-func (m *MockpositionLister) List(arg0 context.Context, arg1 uuid.UUID) ([]trip.Position, error) {
+func (m *MockpositionLister) List(arg0 context.Context, arg1 model.ListPositionsInput) ([]trip.Position, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "List", arg0, arg1)
 	ret0, _ := ret[0].([]trip.Position)

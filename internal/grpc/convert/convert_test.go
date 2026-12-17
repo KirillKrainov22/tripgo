@@ -47,14 +47,15 @@ func TestConversions(t *testing.T) {
 	}
 	value := trip.New(uuid.New(), trip.Data{UserID: uuid.New(), DriverID: uuid.New(), StartPoint: point}, now)
 	result := convert.Trip(value)
-	if result.FinishedAt != nil || result.Status != pb.TripStatus_TRIP_STATUS_ACTIVE {
+	if result.LastPositionAt != nil || result.FinishedAt != nil || result.Status != pb.TripStatus_TRIP_STATUS_ACTIVE {
 		t.Fatal("active trip")
 	}
+	value.LastPositionAt = &now
 	if err := value.Finish(now); err != nil {
 		t.Fatal(err)
 	}
 	result = convert.Trip(value)
-	if result.FinishedAt == nil || result.Status != pb.TripStatus_TRIP_STATUS_COMPLETED {
+	if result.LastPositionAt == nil || !result.LastPositionAt.AsTime().Equal(now) || result.FinishedAt == nil || result.Status != pb.TripStatus_TRIP_STATUS_COMPLETED {
 		t.Fatal("completed trip")
 	}
 }

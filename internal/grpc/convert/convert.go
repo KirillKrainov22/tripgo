@@ -59,6 +59,9 @@ func Trip(value trip.Trip) *pb.Trip {
 	if value.FinishedAt != nil {
 		result.FinishedAt = Timestamp(*value.FinishedAt)
 	}
+	if value.LastPositionAt != nil {
+		result.LastPositionAt = Timestamp(*value.LastPositionAt)
+	}
 	return result
 }
 

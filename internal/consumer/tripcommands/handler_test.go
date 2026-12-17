@@ -1,10 +1,12 @@
 package tripcommands_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -70,14 +72,28 @@ func TestCommandOutcomes(t *testing.T) {
 func TestDLQFailureIsNotAcknowledged(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	creator, publisher, metrics := NewMockcreator(ctrl), NewMockpublisher(ctrl), NewMockmetrics(ctrl)
-	publisher.EXPECT().Publish(gomock.Any(), gomock.Any()).Return(errors.New("broker unavailable"))
-	h := tripcommands.New(creator, publisher, dlqResult, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), noop.NewTracerProvider())
+	var output bytes.Buffer
+	publisher.EXPECT().Publish(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *kgo.Record) error {
+		if output.Len() != 0 {
+			t.Fatal("DLQ success was logged before broker acknowledgement")
+		}
+		return errors.New("broker unavailable")
+	})
+	h := tripcommands.New(creator, publisher, dlqResult, metrics, slog.New(slog.NewJSONHandler(&output, nil)), noop.NewTracerProvider())
 	err := h.Handle(context.Background(), &kgo.Record{Value: []byte("bad")})
 	if err == nil {
 		t.Fatal("DLQ failure must be returned")
 	}
+	if output.Len() != 0 {
+		t.Fatal("failed DLQ publication was logged as sent")
+	}
 	// Only the already formed DLQ message is retried, not the command.
-	publisher.EXPECT().Publish(gomock.Any(), gomock.Any()).Return(nil)
+	publisher.EXPECT().Publish(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *kgo.Record) error {
+		if output.Len() != 0 {
+			t.Fatal("DLQ retry was logged before acknowledgement")
+		}
+		return nil
+	})
 	metrics.EXPECT().Consumed(gomock.Any(), dlqResult)
 	delivery, ok := err.(interface{ Retry(context.Context) error })
 	if !ok {
@@ -85,5 +101,8 @@ func TestDLQFailureIsNotAcknowledged(t *testing.T) {
 	}
 	if err := delivery.Retry(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if strings.Count(output.String(), "command sent to DLQ") != 1 || !strings.Contains(output.String(), `"level":"ERROR"`) {
+		t.Fatalf("unexpected DLQ log: %s", output.String())
 	}
 }

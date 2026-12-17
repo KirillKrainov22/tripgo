@@ -7,6 +7,7 @@ import (
 	api "github.com/KirillKrainov22/tripgo/internal/generated"
 	"github.com/KirillKrainov22/tripgo/internal/http/positionview"
 	"github.com/KirillKrainov22/tripgo/internal/http/respond"
+	"github.com/KirillKrainov22/tripgo/internal/model"
 )
 
 type Handler struct {
@@ -19,7 +20,7 @@ func New(positions positionLister, logger *slog.Logger) *Handler {
 }
 
 func (h *Handler) Handle(w http.ResponseWriter, r *http.Request, tripID api.TripId) {
-	positions, err := h.positions.List(r.Context(), tripID)
+	positions, err := h.positions.List(r.Context(), model.ListPositionsInput{TripID: tripID})
 	if err != nil {
 		respond.Error(w, r, h.logger, err)
 		return

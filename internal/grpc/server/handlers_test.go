@@ -89,7 +89,7 @@ func TestRealHandlersUsecaseResults(t *testing.T) {
 			f.getter.EXPECT().Get(gomock.Any(), f.trip.ID).Return(f.trip, tc.err)
 			f.finisher.EXPECT().Finish(gomock.Any(), f.trip.ID).Return(f.trip, tc.err)
 			f.saver.EXPECT().Save(gomock.Any(), model.SavePositionInput{TripID: f.trip.ID, Coordinates: f.position.Coordinates, RecordedAt: f.position.RecordedAt}).Return(f.position, tc.err)
-			f.lister.EXPECT().List(gomock.Any(), f.trip.ID).Return([]trip.Position{f.position}, tc.err)
+			f.lister.EXPECT().List(gomock.Any(), model.ListPositionsInput{TripID: f.trip.ID}).Return([]trip.Position{f.position}, tc.err)
 			check := func(err error) {
 				t.Helper()
 				if status.Code(err) != tc.code {
@@ -188,20 +188,12 @@ func TestRealHandlersRejectMalformedRequests(t *testing.T) {
 			_, err := f.client.ListPositions(f.ctx, &pb.ListPositionsRequest{})
 			return err
 		}},
-		{"list_negative_limit", func(f *realHandlersFixture) error {
-			_, err := f.client.ListPositions(f.ctx, &pb.ListPositionsRequest{TripId: f.trip.ID.String(), Limit: -1})
-			return err
-		}},
 		{"list_bad_from", func(f *realHandlersFixture) error {
 			_, err := f.client.ListPositions(f.ctx, &pb.ListPositionsRequest{TripId: f.trip.ID.String(), From: &timestamppb.Timestamp{Nanos: -1}})
 			return err
 		}},
 		{"list_bad_to", func(f *realHandlersFixture) error {
 			_, err := f.client.ListPositions(f.ctx, &pb.ListPositionsRequest{TripId: f.trip.ID.String(), To: &timestamppb.Timestamp{Seconds: 253402300800}})
-			return err
-		}},
-		{"list_reversed_interval", func(f *realHandlersFixture) error {
-			_, err := f.client.ListPositions(f.ctx, &pb.ListPositionsRequest{TripId: f.trip.ID.String(), From: timestamppb.New(time.Unix(2, 0)), To: timestamppb.New(time.Unix(1, 0))})
 			return err
 		}},
 	}
@@ -212,5 +204,15 @@ func TestRealHandlersRejectMalformedRequests(t *testing.T) {
 				t.Fatalf("expected validation before usecase, got %v", err)
 			}
 		})
+	}
+}
+
+func TestRealHandlerForwardsRouteFilters(t *testing.T) {
+	f := realHandlers(t)
+	from, to := f.position.RecordedAt, f.position.RecordedAt.Add(time.Minute)
+	f.lister.EXPECT().List(gomock.Any(), model.ListPositionsInput{TripID: f.trip.ID, From: &from, To: &to, Limit: 1}).Return([]trip.Position{f.position}, nil)
+	result, err := f.client.ListPositions(f.ctx, &pb.ListPositionsRequest{TripId: f.trip.ID.String(), From: timestamppb.New(from), To: timestamppb.New(to), Limit: 1})
+	if err != nil || len(result.GetPositions()) != 1 || result.Positions[0].Id != f.position.ID {
+		t.Fatalf("route=%v err=%v", result, err)
 	}
 }

@@ -280,7 +280,8 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 
 	if err := wait(ctx, grpcDone); err != nil {
-		return err
+		errs = append(errs, fmt.Errorf("gRPC shutdown: %w", err))
+		a.grpcServer.Stop()
 	}
 	a.stopBackground()
 	a.poller.StopScanner()

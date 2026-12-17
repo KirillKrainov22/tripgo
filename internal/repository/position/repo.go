@@ -6,15 +6,17 @@ import (
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/KirillKrainov22/tripgo/internal/domain/trip"
 	"github.com/KirillKrainov22/tripgo/internal/infra/postgres/transaction"
+	"github.com/KirillKrainov22/tripgo/internal/model"
 )
 
-var positionColumns = []string{"id", "trip_id", "latitude", "longitude", "recorded_at"}
+const recordedAtColumn = "recorded_at"
+
+var positionColumns = []string{"id", "trip_id", "latitude", "longitude", recordedAtColumn}
 
 type Repository struct {
 	pool    *pgxpool.Pool
@@ -43,12 +45,21 @@ func (r *Repository) Save(ctx context.Context, value trip.Position) (trip.Positi
 	return saved, nil
 }
 
-func (r *Repository) List(ctx context.Context, tripID uuid.UUID) ([]trip.Position, error) {
+func (r *Repository) List(ctx context.Context, input model.ListPositionsInput) ([]trip.Position, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
-	query, args, err := sq.Select(positionColumns...).From("trip_positions").
-		Where(sq.Eq{"trip_id": tripID}).OrderBy("recorded_at", "id").
-		PlaceholderFormat(sq.Dollar).ToSql()
+	builder := sq.Select(positionColumns...).From("trip_positions").
+		Where(sq.Eq{"trip_id": input.TripID}).OrderBy(recordedAtColumn, "id")
+	if input.From != nil {
+		builder = builder.Where(sq.GtOrEq{recordedAtColumn: *input.From})
+	}
+	if input.To != nil {
+		builder = builder.Where(sq.LtOrEq{recordedAtColumn: *input.To})
+	}
+	if input.Limit > 0 {
+		builder = builder.Limit(uint64(input.Limit))
+	}
+	query, args, err := builder.PlaceholderFormat(sq.Dollar).ToSql()
 	if err != nil {
 		return nil, fmt.Errorf("build select positions: %w", err)
 	}

@@ -23,7 +23,7 @@ type (
 		Save(context.Context, model.SavePositionInput) (trip.Position, error)
 	}
 	positionLister interface {
-		List(context.Context, uuid.UUID) ([]trip.Position, error)
+		List(context.Context, model.ListPositionsInput) ([]trip.Position, error)
 	}
 )
 

@@ -20,7 +20,7 @@ func (r *Repository) Create(ctx context.Context, value trip.Trip) (trip.Trip, er
 	defer cancel()
 	query, args, err := sq.Insert("trips").Columns(tripColumns...).
 		Values(value.ID, value.UserID, value.DriverID, value.StartPoint.Latitude, value.StartPoint.Longitude,
-			value.EndPoint.Latitude, value.EndPoint.Longitude, value.Price, string(value.Status), value.StartedAt, value.FinishedAt).
+			value.EndPoint.Latitude, value.EndPoint.Longitude, value.Price, string(value.Status), value.StartedAt, value.FinishedAt, value.LastPositionAt).
 		Suffix("RETURNING " + strings.Join(tripColumns, ", ")).PlaceholderFormat(sq.Dollar).ToSql()
 	if err != nil {
 		return trip.Trip{}, fmt.Errorf("build insert trip: %w", err)
