@@ -19,12 +19,13 @@ func NewLogger(out io.Writer, level slog.Level) *slog.Logger {
 
 func (h traceHandler) Handle(ctx context.Context, record slog.Record) error {
 	spanContext := trace.SpanContextFromContext(ctx)
+	traceID, spanID := "", ""
 	if spanContext.IsValid() {
-		record.AddAttrs(
-			slog.String("trace_id", spanContext.TraceID().String()),
-			slog.String("span_id", spanContext.SpanID().String()),
-		)
+		traceID = spanContext.TraceID().String()
+		spanID = spanContext.SpanID().String()
 	}
+	record.AddAttrs(slog.String("trace_id", traceID), slog.String("span_id", spanID))
+
 	return h.Handler.Handle(ctx, record)
 }
 

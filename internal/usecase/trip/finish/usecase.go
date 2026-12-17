@@ -1,3 +1,4 @@
+//go:generate go tool mockgen -source=${GOFILE} -destination=events_mocks_test.go -package=finish_test
 package finish
 
 import (
@@ -11,15 +12,30 @@ import (
 	"github.com/KirillKrainov22/tripgo/internal/domain/trip"
 )
 
+type (
+	completedPublisher interface {
+		Completed(context.Context, trip.Trip) error
+	}
+	eventMetrics interface{ Published(context.Context, string) }
+)
+
 type UseCase struct {
-	trips   tripRepository
-	tx      txManager
-	metrics tripMetrics
-	logger  *slog.Logger
+	publisher    completedPublisher
+	eventMetrics eventMetrics
+	trips        tripRepository
+	tx           txManager
+	metrics      tripMetrics
+	logger       *slog.Logger
 }
 
 func New(trips tripRepository, tx txManager, metrics tripMetrics, logger *slog.Logger) *UseCase {
 	return &UseCase{trips: trips, tx: tx, metrics: metrics, logger: logger}
+}
+
+func (u *UseCase) WithEvents(publisher completedPublisher, metrics eventMetrics) *UseCase {
+	u.publisher = publisher
+	u.eventMetrics = metrics
+	return u
 }
 
 func (u *UseCase) Finish(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
@@ -45,6 +61,14 @@ func (u *UseCase) Finish(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
 	})
 	if err != nil {
 		return trip.Trip{}, fmt.Errorf("finish trip: %w", err)
+	}
+	if u.publisher != nil {
+		result := "ok"
+		if err := u.publisher.Completed(ctx, finished); err != nil {
+			result = "error"
+			u.logger.ErrorContext(ctx, "publish completed trip failed", "error", err, "trip_id", id.String())
+		}
+		u.eventMetrics.Published(ctx, result)
 	}
 	u.metrics.TripCompleted(ctx)
 	u.logger.InfoContext(ctx, "trip completed", "trip_id", id.String())

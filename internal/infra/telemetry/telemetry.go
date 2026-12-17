@@ -19,6 +19,7 @@ import (
 const serviceName = "trip-service"
 
 type Telemetry struct {
+	spanProcessor  sdktrace.SpanProcessor
 	TracerProvider *sdktrace.TracerProvider
 	MeterProvider  *sdkmetric.MeterProvider
 }
@@ -40,9 +41,10 @@ func Setup(ctx context.Context, logger *slog.Logger) (*Telemetry, error) {
 	if err != nil {
 		return nil, err
 	}
+	spanProcessor := sdktrace.NewBatchSpanProcessor(traceExporter)
 	tracerProvider := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
-		sdktrace.WithBatcher(traceExporter),
+		sdktrace.WithSpanProcessor(spanProcessor),
 	)
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
@@ -51,7 +53,7 @@ func Setup(ctx context.Context, logger *slog.Logger) (*Telemetry, error) {
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
 		logger.Warn("telemetry export failed", "error", err)
 	}))
-	return &Telemetry{TracerProvider: tracerProvider, MeterProvider: meterProvider}, nil
+	return &Telemetry{TracerProvider: tracerProvider, MeterProvider: meterProvider, spanProcessor: spanProcessor}, nil
 }
 
 func (t *Telemetry) Meter() metric.Meter {
@@ -59,7 +61,13 @@ func (t *Telemetry) Meter() metric.Meter {
 }
 
 func (t *Telemetry) Shutdown(ctx context.Context) error {
-	return errors.Join(t.TracerProvider.Shutdown(ctx), t.MeterProvider.Shutdown(ctx))
+	// Provider.Shutdown skips its processors when ctx is already canceled.
+	// Stop the owned processor explicitly so its queue cannot leak on timeout.
+	var processorErr error
+	if t.spanProcessor != nil {
+		processorErr = t.spanProcessor.Shutdown(ctx)
+	}
+	return errors.Join(processorErr, t.TracerProvider.Shutdown(ctx), t.MeterProvider.Shutdown(ctx))
 }
 
 func version() string {

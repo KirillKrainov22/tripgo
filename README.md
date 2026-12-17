@@ -1,6 +1,6 @@
 # TripGo — сервис поездок
 
-HTTP-сервис на Go для создания, получения и завершения поездок. Данные хранятся
+HTTP- и gRPC-сервис на Go для создания, получения и завершения поездок. Данные хранятся
 в PostgreSQL. Сделаны лабораторные работы:
 
 - [№1](https://github.com/course-go-autumn-2026/course/blob/main/homework/tasks/01-http-and-postgres/README.md):
@@ -8,7 +8,8 @@ HTTP-сервис на Go для создания, получения и зав�
 - [№2](https://github.com/course-go-autumn-2026/course/blob/main/homework/tasks/02-architecture-and-observability/README.md):
   слои, тесты, линтер, логи, метрики и трейсы через OpenTelemetry;
 - [№3](https://github.com/course-go-autumn-2026/course/blob/main/homework/tasks/03-positions-and-worker-pool/README.md):
-  координаты поездки и фоновый опрос устаревших поездок через очередь и пул воркеров.
+  координаты поездки и фоновый опрос устаревших поездок через очередь и пул воркеров;
+- №4 — gRPC API, push-гейтвей по gRPC, события и команды Kafka с inbox и DLQ.
 
 Сделаны и задания со звёздочкой: мутационное тестирование (ЛР2), выборка батчами и
 приоритетная очередь (ЛР3).
@@ -380,14 +381,18 @@ Read Committed и кладёт её в контекст. Репозиторий 
 
 ```sh
 make docker-build
-make docker-run DOCKER_PORT=8081
+make docker-run DOCKER_PORT=8081 DOCKER_GRPC_PORT=9092
 ```
 
 Сборка в `deploy/Dockerfile` двухэтапная: программа компилируется в образе Go,
 затем только исполняемый файл копируется в образ на `scratch`. Процесс работает от
 пользователя `65532:65532`. `make docker-run` берёт адреса из `.env` и переводит
-локальные адреса PostgreSQL, Push Service и OTLP-коллектора на `host.docker.internal`,
-чтобы контейнер обращался к окружению на хосте. Внешние адреса остаются прежними.
+локальные адреса PostgreSQL, HTTP/gRPC Push Service, Kafka и OTLP-коллектора на `host.docker.internal`,
+чтобы контейнер обращался к окружению на хосте. `DOCKER_PORT` задаёт внешний HTTP-порт,
+`DOCKER_GRPC_PORT` — внешний gRPC-порт. На Linux добавляется host gateway для
+`host.docker.internal`. Kafka-клиент при `BROKER_LOOPBACK_HOST=host.docker.internal`
+переводит также loopback-адреса из metadata брокера. Это значение задаёт
+`make docker-run`, при локальном запуске переменная пустая.
 
 ## Структура проекта
 
@@ -408,3 +413,118 @@ migrations/           SQL-миграции
 contracts/            исходные контракты курса
 deploy/               Dockerfile
 ```
+
+
+## ЛР4 — gRPC и Kafka
+
+Для генерации нужен `protoc` 33.0. Go-плагины закреплены в `go.mod`.
+`make generate` генерирует Trip и Push, затем HTTP-контракт и моки.
+Путь к компилятору можно передать как `make generate PROTOC=/path/to/protoc`.
+Результат генерации хранится в `internal/generated`.
+
+Сервис слушает `GRPC_ADDR` одновременно с HTTP. В reflection доступны
+`CreateTrip`, `GetTrip`, `FinishTrip`, `AddPosition`, `ListPositions` сервиса
+`tripgo.trip.v1.TripService`, а также `grpc.health.v1.Health`.
+Оба транспорта используют общие usecase. gRPC-модели преобразуются в транспортном слое.
+
+| Ошибка | gRPC-код |
+|---|---|
+| Валидация | `INVALID_ARGUMENT` |
+| Поездка не найдена | `NOT_FOUND` |
+| Поездка завершена | `FAILED_PRECONDITION` |
+| Водитель занят | `ALREADY_EXISTS` |
+| Внутренняя ошибка | `INTERNAL` |
+
+`make docker-run` публикует HTTP- и gRPC-порты.
+Push-гейтвей приложения использует gRPC по `PUSH_GRPC_ADDR`, одно соединение
+на приложение и `PUSH_REQUEST_TIMEOUT` на каждый вызов. HTTP-реализация из ЛР3 доступна при `PUSH_TRANSPORT=http` и использует
+`PUSH_HTTP_URL`. Значение по умолчанию в `.env.example` — `PUSH_TRANSPORT=grpc`.
+
+| Топик | Сообщение | Ключ |
+|---|---|---|
+| `trip.events.v1` | `TripCompletedEvent` | `trip_id` |
+| `trip.commands.v1` | `CreateTripCommand` | `driver_id` |
+| `trip.commands.v1.dlq` | Исходная необработанная команда | Исходный ключ |
+
+Форматы JSON приведены в `contracts/events/README.md`. Событие завершения
+содержит заголовки `event_type=trip.completed`, `event_id` и
+`content-type=application/json`. UUID `event_id` создаётся один раз и совпадает
+с полем тела. Producer вызывается после коммита завершения поездки.
+
+**Окно потери события.** Если процесс упадёт между коммитом БД и публикацией
+либо публикация завершится ошибкой, поездка останется завершённой, а событие
+может потеряться. Ответ HTTP будет `200`, ошибка публикации попадёт в Error-лог
+и `tripgo.events.published{result="error"}`. Transactional outbox относится к ЛР5.
+
+Публикация Kafka ограничена `BROKER_REQUEST_TIMEOUT`, в том числе когда запрос
+уже отправлен, а ответ брокера потерян. Producer использует отменяемое ожидание
+результата и отключённые идемпотентные повторы franz-go. При таймауте результат
+доставки может быть неизвестен: брокер мог принять событие до потери ответа.
+Для дедупликации у события есть постоянный `event_id`, у входящей команды —
+`command_id` в inbox. Ошибка и таймаут публикации не отменяют завершение поездки.
+
+Consumer группы `trip-service` валидирует JSON и создаёт поездку через общий
+usecase. Сначала он резервирует `command_id` в `processed_commands`, затем
+создаёт поездку в той же транзакции. Для этого идентификатор поездки генерируется
+в сценарии обработки команды, а внешний ключ inbox проверяется при коммите
+(`DEFERRABLE INITIALLY DEFERRED`). Конкурирующая вставка того же `command_id`
+ожидает завершения первой транзакции и распознаётся как дубль.
+Счётчик созданных поездок обновляется после внешнего коммита.
+
+Любая ошибка обработки команды, включая ошибку БД, ведёт в DLQ без повтора
+бизнес-операции. Сообщение сохраняет ключ, тело и исходные заголовки, к ним
+добавляются `dlq.reason`, `dlq.error`, `dlq.original_topic`,
+`dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at`.
+Offset подтверждается после успеха, дубля или подтверждённой записи в DLQ.
+При недоступности брокера повторяется доставка уже сформированного DLQ-сообщения
+или подтверждение offset. Выполнение команды при этом не повторяется.
+
+Партиции обрабатываются независимо, внутри партиции сохраняется порядок.
+`CONSUMER_WORKERS` ограничивает число одновременно обрабатываемых записей.
+Партиция приостанавливается до завершения обработки и коммита её записи,
+поэтому свободные воркеры продолжают читать другие партиции.
+`BROKER_REQUEST_TIMEOUT` ограничивает I/O, `BROKER_RECONNECT_INTERVAL` задаёт
+интервал ожидания восстановления брокера. При остановке consumer прекращает
+чтение, дорабатывает текущие сообщения в пределах `SHUTDOWN_TIMEOUT` и закрывает клиент.
+
+Метрики ЛР4 соответствуют каталогу курса — `rpc.server.duration`,
+`rpc.client.duration`, `messaging.publish.duration`, `tripgo.events.published`,
+`tripgo.commands.consumed`, `tripgo.consumer.lag`. Лаг рассчитывается по
+подтверждённым offset группы через административный API брокера.
+
+Для проверки выполните `make generate`, `make lint`, `make test`, затем
+`tripgoctl environment start`, `make migrate` и `make test-integration`.
+Интеграционные тесты создают временные топики, используют реальный брокер и БД
+из `.env` и проверяют конкурентные дубли, откат inbox, DLQ и следующую команду.
+В приложении также проверяются все пять gRPC-методов и совпадение данных с HTTP.
+Проверка потерянного ACK читает реальный ответ брокера, но удерживает его
+перед передачей producer. Тест проверяет дедлайн и явную отмену контекста.
+
+После `make docker-run` можно проверить контейнер с хоста:
+
+```sh
+DOCKER_TEST_GRPC_ADDR=127.0.0.1:9091 DOCKER_TEST_HTTP_URL=http://127.0.0.1:8080 make test-integration
+```
+
+`TestDockerRun` проверяет оба опубликованных порта, событие завершения и
+создание поездки командой Kafka. Без этих переменных тест пропускается.
+
+Для ручной проверки опубликуйте через Redpanda Console валидную команду,
+повторите её `command_id`, затем отправьте битое сообщение и следующую валидную
+команду. В БД должны появиться две поездки, в DLQ — битое сообщение.
+В описание PR приложите скриншот DLQ из `docs/lab04-dlq.jpg`.
+
+
+### Сквозная трассировка
+
+W3C TraceContext передаётся в gRPC metadata (`traceparent`, `tracestate`) и в
+заголовках Kafka. Producer создаёт спан `publish` с
+`messaging.destination.name`, consumer извлекает контекст и продолжает его
+спаном `consume`. Контекст обработки передаётся usecase и SQL-запросам.
+
+Для демонстрации выполните `make test-integration`. Тест `TestCommandTrace`
+публикует команду с активным спаном и печатает `trace_id`. По нему в Jaeger
+видны `create-trip-command → publish → consume` и SQL создания поездки.
+Команда поступает в `trip.commands.v1`, событие завершения публикуется в
+`trip.events.v1` для внешних потребителей. Обычная публикация через Console
+не имеет родительского спана, поэтому для демонстрации используется тестовый producer.

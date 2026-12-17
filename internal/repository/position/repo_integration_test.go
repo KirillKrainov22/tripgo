@@ -13,6 +13,7 @@ import (
 
 	"github.com/KirillKrainov22/tripgo/internal/domain/trip"
 	"github.com/KirillKrainov22/tripgo/internal/infra/postgres/transaction"
+	"github.com/KirillKrainov22/tripgo/internal/model"
 	positionrepo "github.com/KirillKrainov22/tripgo/internal/repository/position"
 	triprepo "github.com/KirillKrainov22/tripgo/internal/repository/trip"
 )
@@ -72,7 +73,7 @@ func TestListSortsByRecordedAtThenID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	route, err := repo.List(context.Background(), value.ID)
+	route, err := repo.List(context.Background(), model.ListPositionsInput{TripID: value.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,11 +126,60 @@ func TestSavePositionUpdatesTripAtomically(t *testing.T) {
 	if !lastPosition.Equal(recordedAt) {
 		t.Fatalf("last_position_at = %v after rollback, want %v", lastPosition, recordedAt)
 	}
-	route, err := positions.List(context.Background(), value.ID)
+	route, err := positions.List(context.Background(), model.ListPositionsInput{TripID: value.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(route) != 1 {
 		t.Fatalf("positions after rollback = %d, want 1", len(route))
+	}
+}
+
+func TestListFiltersInRepository(t *testing.T) {
+	pool := newPool(t)
+	repo := positionrepo.New(pool, 3*time.Second)
+	value := createTrip(t, pool)
+	base := trip.Timestamp(time.Now().Add(-10 * time.Minute))
+	middle, end := base.Add(time.Minute), base.Add(2*time.Minute)
+	ids := make([]int64, 0, 4)
+	for _, at := range []time.Time{base, middle, middle, end} {
+		point, err := repo.Save(context.Background(), position(value.ID, at))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, point.ID)
+	}
+	other := createTrip(t, pool)
+	if _, err := repo.Save(context.Background(), position(other.ID, middle)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		input model.ListPositionsInput
+		want  []int64
+	}{
+		{"unfiltered", model.ListPositionsInput{}, ids},
+		{"inclusive range", model.ListPositionsInput{From: &middle, To: &middle}, ids[1:3]},
+		{"lower bound", model.ListPositionsInput{From: &middle}, ids[1:]},
+		{"upper bound", model.ListPositionsInput{To: &middle}, ids[:3]},
+		{"limit with equal timestamps", model.ListPositionsInput{From: &middle, To: &end, Limit: 1}, ids[1:2]},
+		{"limit without range", model.ListPositionsInput{Limit: 2}, ids[:2]},
+		{"empty range", model.ListPositionsInput{From: &end, To: &base}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.input.TripID = value.ID
+			route, err := repo.List(context.Background(), tc.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(route) != len(tc.want) {
+				t.Fatalf("route length=%d, want %d", len(route), len(tc.want))
+			}
+			for i, point := range route {
+				if point.ID != tc.want[i] {
+					t.Fatalf("route[%d]=%d, want %d", i, point.ID, tc.want[i])
+				}
+			}
+		})
 	}
 }

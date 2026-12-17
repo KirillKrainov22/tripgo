@@ -4,11 +4,10 @@ package list
 import (
 	"context"
 
-	"github.com/google/uuid"
-
 	"github.com/KirillKrainov22/tripgo/internal/domain/trip"
+	"github.com/KirillKrainov22/tripgo/internal/model"
 )
 
 type positionLister interface {
-	List(ctx context.Context, tripID uuid.UUID) ([]trip.Position, error)
+	List(ctx context.Context, input model.ListPositionsInput) ([]trip.Position, error)
 }

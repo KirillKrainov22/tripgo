@@ -76,6 +76,7 @@ linters:
         transport:
           files:
             - "**/internal/http/**"
+            - "**/internal/grpc/**"
           deny:
             - pkg: github.com/KirillKrainov22/tripgo/internal/repository
               desc: транспорт работает через usecase, а не с репозиторием

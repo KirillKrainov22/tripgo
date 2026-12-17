@@ -14,6 +14,7 @@ import (
 	"github.com/KirillKrainov22/tripgo/internal/domain/trip"
 	api "github.com/KirillKrainov22/tripgo/internal/generated"
 	"github.com/KirillKrainov22/tripgo/internal/http/position/list"
+	"github.com/KirillKrainov22/tripgo/internal/model"
 )
 
 func serve(usecase *MockpositionLister, tripID uuid.UUID) *httptest.ResponseRecorder {
@@ -27,7 +28,7 @@ func TestListHandlerReturnsRoute(t *testing.T) {
 	usecase := NewMockpositionLister(gomock.NewController(t))
 	tripID := uuid.New()
 	first := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
-	usecase.EXPECT().List(gomock.Any(), tripID).Return([]trip.Position{
+	usecase.EXPECT().List(gomock.Any(), model.ListPositionsInput{TripID: tripID}).Return([]trip.Position{
 		{ID: 1, TripID: tripID, RecordedAt: first},
 		{ID: 2, TripID: tripID, RecordedAt: first.Add(time.Minute)},
 	}, nil)
@@ -49,7 +50,7 @@ func TestListHandlerReturnsRoute(t *testing.T) {
 func TestListHandlerEmptyRoute(t *testing.T) {
 	usecase := NewMockpositionLister(gomock.NewController(t))
 	tripID := uuid.New()
-	usecase.EXPECT().List(gomock.Any(), tripID).Return([]trip.Position{}, nil)
+	usecase.EXPECT().List(gomock.Any(), model.ListPositionsInput{TripID: tripID}).Return([]trip.Position{}, nil)
 
 	recorder := serve(usecase, tripID)
 
@@ -61,7 +62,7 @@ func TestListHandlerEmptyRoute(t *testing.T) {
 func TestListHandlerUnknownTrip(t *testing.T) {
 	usecase := NewMockpositionLister(gomock.NewController(t))
 	tripID := uuid.New()
-	usecase.EXPECT().List(gomock.Any(), tripID).Return(nil, trip.ErrTripNotFound)
+	usecase.EXPECT().List(gomock.Any(), model.ListPositionsInput{TripID: tripID}).Return(nil, trip.ErrTripNotFound)
 
 	recorder := serve(usecase, tripID)
 
